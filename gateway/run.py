@@ -4407,18 +4407,17 @@ class GatewayRunner:
         restart_notification_pending = _restart_notification_pending()
         delivered_restart_target = await self._send_restart_notification()
 
-        # Broadcast a lightweight "gateway is back" message to configured
-        # home channels only when this startup is resuming from /restart. If a
-        # /restart requester already received a direct completion notice in the
-        # same chat, skip the generic broadcast there to avoid duplicates while
-        # still allowing a home-channel fallback when the direct send fails.
+        # Always send the home-channel startup message on any successful boot,
+        # and skip the /restart target only when that same chat already got a
+        # direct completion notice.
+        skip_home_targets = None
         if restart_notification_pending or delivered_restart_target is not None:
             skip_home_targets = (
                 {delivered_restart_target} if delivered_restart_target else None
             )
-            await self._send_home_channel_startup_notifications(
-                skip_targets=skip_home_targets,
-            )
+        await self._send_home_channel_startup_notifications(
+            skip_targets=skip_home_targets,
+        )
 
         # Automatically continue fresh sessions that were interrupted by the
         # previous gateway restart/shutdown.  The resume_pending flag is cleared
@@ -14871,7 +14870,10 @@ class GatewayRunner:
         """
         delivered: set[tuple[str, str, Optional[str]]] = set()
         skipped = skip_targets or set()
-        message = "♻️ Gateway online — Hermes is back and ready."
+        message = os.getenv(
+            "HERMES_GATEWAY_STARTUP_MESSAGE",
+            "♻️ Gateway online — Hermes is back and ready.",
+        )
 
         for platform, adapter in self.adapters.items():
             home = self.config.get_home_channel(platform)
