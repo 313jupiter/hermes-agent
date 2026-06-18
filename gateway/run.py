@@ -8339,6 +8339,88 @@ class GatewayRunner:
                 pass
         return source
 
+    def _detect_team_lead_profile(self, text: str) -> Optional[str]:
+        raw = (text or "").lower()
+        if not raw:
+            return None
+        if any(k in raw for k in ("통합", "종합", "전체", "물류+매입", "매입+재무", "물류+재무")):
+            return "integrated"
+        if any(k in raw for k in ("손익", "마진", "현금흐름", "비용", "자금", "재무")):
+            return "finance-lead"
+        if any(k in raw for k in ("매입", "발주", "공급처", "단가", "리드타임")):
+            return "maeip-lead"
+        if any(k in raw for k in ("물류", "재고", "입고", "출고", "회전율", "보관비")):
+            return "logistics-lead"
+        return None
+
+    async def _try_team_lead_routing(self, source, message_text: str):
+        try:
+            if source.platform != Platform.DISCORD:
+                return None
+            target_channels = {"1509064287174525121", "1509079757864566874"}
+            if str(source.chat_id or "") not in target_channels:
+                return None
+            profile = self._detect_team_lead_profile(message_text)
+            if not profile:
+                return None
+
+            script_path = os.path.expanduser("~/.hermes/scripts/run-team-lead.sh")
+            if not os.path.exists(script_path):
+                logger.warning("team-lead routing skipped: script not found at %s", script_path)
+                return None
+
+            base_prompt = (
+                "다음 사용자 질문을 분석해 운영 채널 형식으로 답하라. "
+                "반드시 결론>근거(시트/탭/기간/수치)>리스크>권고안 순서로 작성하고, "
+                "데이터가 부족하면 추정하지 말고 추가자료 요청 후 임시판단/확정판단을 구분하라.\n\n"
+                f"[질문]\n{message_text}\n"
+            )
+
+            async def _run(profile_name: str):
+                with tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False, encoding="utf-8") as tf:
+                    tf.write(base_prompt)
+                    prompt_file = tf.name
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        script_path,
+                        profile_name,
+                        prompt_file,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    out, err = await asyncio.wait_for(proc.communicate(), timeout=360)
+                    if proc.returncode != 0:
+                        logger.warning(
+                            "team-lead route failed profile=%s rc=%s err=%s",
+                            profile_name,
+                            proc.returncode,
+                            err.decode("utf-8", errors="replace")[:500],
+                        )
+                        return None
+                    return out.decode("utf-8", errors="replace").strip()
+                finally:
+                    try:
+                        os.unlink(prompt_file)
+                    except Exception:
+                        pass
+
+            if profile == "integrated":
+                outputs = []
+                for p in ("logistics-lead", "maeip-lead", "finance-lead"):
+                    routed = await _run(p)
+                    if not routed:
+                        return None
+                    outputs.append(f"[{p}]\n{routed}")
+                return ("\n\n".join(outputs), "integrated")
+
+            routed = await _run(profile)
+            if not routed:
+                return None
+            return (routed, profile)
+        except Exception as e:
+            logger.warning("team-lead routing error: %s", e, exc_info=True)
+            return None
+
     async def _handle_message_with_agent(self, event, source, _quick_key: str, run_generation: int):
         """Inner handler that runs under the _running_agents sentinel guard."""
         _msg_start_time = time.time()
@@ -8975,18 +9057,39 @@ class GatewayRunner:
             }
             await self.hooks.emit("agent:start", hook_ctx)
 
-            # Run the agent
-            agent_result = await self._run_agent(
-                message=message_text,
-                context_prompt=context_prompt,
-                history=history,
-                source=source,
-                session_id=session_entry.session_id,
-                session_key=session_key,
-                run_generation=run_generation,
-                event_message_id=self._reply_anchor_for_event(event),
-                channel_prompt=event.channel_prompt,
-            )
+            # Deterministic split routing for team-lead Discord channels.
+            _routed = await self._try_team_lead_routing(source, message_text)
+            if _routed:
+                routed_text, routed_profile = _routed
+                logger.info(
+                    "team-lead deterministic route: chat=%s profile=%s",
+                    source.chat_id or "unknown",
+                    routed_profile,
+                )
+                agent_result = {
+                    "final_response": routed_text,
+                    "messages": [
+                        {"role": "user", "content": message_text},
+                        {"role": "assistant", "content": routed_text},
+                    ],
+                    "api_calls": 0,
+                    "history_offset": len(history),
+                    "tools": [],
+                    "already_sent": False,
+                }
+            else:
+                # Run the agent
+                agent_result = await self._run_agent(
+                    message=message_text,
+                    context_prompt=context_prompt,
+                    history=history,
+                    source=source,
+                    session_id=session_entry.session_id,
+                    session_key=session_key,
+                    run_generation=run_generation,
+                    event_message_id=self._reply_anchor_for_event(event),
+                    channel_prompt=event.channel_prompt,
+                )
 
             # Stop persistent typing indicator now that the agent is done
             try:
